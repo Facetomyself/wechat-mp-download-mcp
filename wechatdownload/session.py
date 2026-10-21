@@ -116,6 +116,10 @@ def credentials_in_text(text: str, source: str = "", mtime: float = 0) -> list[C
         )
         if not cred.uin or not cred.key:
             continue
+        if not TOKEN_RE.match(cred.uin) or not TOKEN_RE.match(cred.key):
+            continue
+        if cred.pass_ticket and not TOKEN_RE.match(cred.pass_ticket):
+            continue
         ident = (cred.uin, cred.key, cred.pass_ticket)
         if ident in seen:
             continue
@@ -212,7 +216,7 @@ def credentials_from_urls(urls: list[str], source: str, mtime: float = 0) -> lis
 def credential_plausible(cred: Credential) -> bool:
     if not cred.uin or not cred.key:
         return False
-    if len(cred.key) < 8 or len(cred.uin) > 128 or len(cred.key) > 1024:
+    if len(cred.uin) > 128 or len(cred.key) > 1024:
         return False
     if not TOKEN_RE.match(cred.uin) or not TOKEN_RE.match(cred.key):
         return False

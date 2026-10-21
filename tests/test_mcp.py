@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 from wechatdownload.app import App, ensure_mp_url
 from wechatdownload.models import Credential
 from wechatdownload.server import AGENT_NAMES, FULL_NAMES, build_server
+from wechatdownload.session import SessionSnapshot
 from wechatdownload.urls import KEY_EXPIRED_TEXT
 
 
@@ -42,6 +43,9 @@ class Scripted:
         self.pages: dict[int, str] = {}
         self.articles: dict[str, str] = {}
         self.album: dict[str, str] = {}
+        self.cookie = ""
+        self.require_cookie = False
+        self.seen_cookies: list[str] = []
 
     def get_text(self, url: str, user_agent: str | None = None) -> str:
         if "action=home" in url:
@@ -49,8 +53,15 @@ class Scripted:
                 return KEY_EXPIRED_TEXT
             return "公众号首页"
         if "action=getmsg" in url:
+            self.seen_cookies.append(self.cookie)
+            if "key=bad" in url:
+                return KEY_EXPIRED_TEXT
+            if self.require_cookie and not self.cookie:
+                return '{"base_resp":{"ret":-3,"errmsg":"no session","cookie_count":0},"ret":-3,"errmsg":"no session"}'
             offset = int(parse_qs(urlparse(url).query)["offset"][0])
-            return self.pages[offset]
+            if offset in self.pages:
+                return self.pages[offset]
+            return history_page("probe", ARTICLE, 0, 0)
         if url in self.articles:
             return self.articles[url]
         for needle, body in self.album.items():
@@ -69,7 +80,7 @@ class McpAppTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.transport = Scripted()
-        self.app = App(self.root, transport=self.transport, scan=self._scan)
+        self.app = App(self.root, transport=self.transport, scan=self._scan, inspect=self._inspect)
         self.seen_keys: list[str] = []
 
     def tearDown(self) -> None:
@@ -79,6 +90,9 @@ class McpAppTests(unittest.TestCase):
 
     def _scan(self, roots: list[Path] | None = None) -> list[Credential]:
         return [Credential(uin="11112222", key=SECRET, pass_ticket="ticket", source="mem")]
+
+    def _inspect(self, biz: str, roots: list[Path] | None = None) -> SessionSnapshot:
+        return SessionSnapshot(page_opened=True, cookie_status="ok")
 
     def _import(self, key: str = SECRET) -> dict:
         prepared = self.app.prepare_account("https://mp.weixin.qq.com/s?__biz=Abcd1234&mid=1&idx=1")
@@ -119,7 +133,7 @@ class McpAppTests(unittest.TestCase):
             "done_urls": done,
         }
         (folder / "job.json").write_text(json.dumps(payload), encoding="utf-8")
-        restored = App(self.root, transport=self.transport, scan=self._scan)
+        restored = App(self.root, transport=self.transport, scan=self._scan, inspect=self._inspect)
         status = restored.job_status("abc123")
         self.assertEqual(status["status"], "failed")
         self.assertIn("resume_job", status["error"])
@@ -144,6 +158,7 @@ class McpAppTests(unittest.TestCase):
             "https://mp.weixin.qq.com/mp/profile_ext?action=home&__biz=Abcd1234&uin=11112222&key=bad&pass_ticket=ticket&x=1"
         )
         self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "key_expired")
         self.assertFalse(self.app.session_status()["ready"])
 
     def test_history_job_resumes_after_key_expiry(self) -> None:
@@ -309,6 +324,53 @@ class McpAppTests(unittest.TestCase):
         diagnose = next(tool for tool in agent_tools if tool.name == "mp_diagnose")
         rejected = diagnose.fn(body="x" * 20_001)
         self.assertFalse(rejected["ok"])
+
+    def test_capture_reports_missing_cookie(self) -> None:
+        self.transport.require_cookie = True
+        self.app.inspect = lambda biz, roots=None: SessionSnapshot(page_opened=True, cookie_status="missing")
+        self.app.prepare_account("https://mp.weixin.qq.com/s?__biz=Abcd1234&mid=1")
+        captured = self.app.capture_session()
+        self.assertFalse(captured["ok"])
+        self.assertEqual(captured["reason"], "missing_cookie")
+        self.assertIn("no session", captured["error"])
+        self.assertFalse(self.app.session_status()["ready"])
+        self.assertNotIn(SECRET, json.dumps(captured, ensure_ascii=False))
+
+    def test_capture_reports_cookies_locked(self) -> None:
+        self.transport.require_cookie = True
+        self.app.inspect = lambda biz, roots=None: SessionSnapshot(page_opened=True, cookie_status="locked")
+        self.app.prepare_account("https://mp.weixin.qq.com/s?__biz=Abcd1234&mid=1")
+        captured = self.app.capture_session()
+        self.assertFalse(captured["ok"])
+        self.assertEqual(captured["reason"], "cookies_locked")
+        self.assertIn("不要退出微信", captured["error"])
+        self.assertFalse(self.app.session_status()["ready"])
+
+    def test_capture_reports_page_not_opened(self) -> None:
+        self.app.scan = lambda roots=None: []
+        self.app.inspect = lambda biz, roots=None: SessionSnapshot(page_opened=False, cookie_status="missing")
+        self.app.prepare_account("https://mp.weixin.qq.com/s?__biz=Abcd1234&mid=1")
+        captured = self.app.capture_session()
+        self.assertFalse(captured["ok"])
+        self.assertEqual(captured["reason"], "page_not_opened")
+        self.assertIn("confirmation_url", captured)
+        self.assertNotIn("import_session_url", captured["error"])
+
+    def test_capture_sends_cookie_on_getmsg(self) -> None:
+        self.transport.require_cookie = True
+        self.app.inspect = lambda biz, roots=None: SessionSnapshot(
+            page_opened=True, cookie="wxuin=1; slave_sid=abc", cookie_status="ok"
+        )
+        self.app.prepare_account("https://mp.weixin.qq.com/s?__biz=Abcd1234&mid=1")
+        captured = self.app.capture_session()
+        self.assertTrue(captured["ok"])
+        self.assertTrue(captured["has_cookie"])
+        self.assertNotIn("slave_sid=abc", json.dumps(captured, ensure_ascii=False))
+        self.assertIn("wxuin=1; slave_sid=abc", self.transport.seen_cookies)
+        self.transport.pages[0] = history_page("甲", ARTICLE, 10, 0)
+        listed = self.app.list_history(max_pages=1)
+        self.assertTrue(listed["ok"])
+        self.assertEqual(self.transport.cookie, "wxuin=1; slave_sid=abc")
 
 
 if __name__ == "__main__":

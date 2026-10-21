@@ -18,9 +18,9 @@ wechatdownload.app
 
 ## 会话
 
-`uin`、`key`、`pass_ticket` 由已登录的微信电脑版在打开公众号页时写出。程序不计算这些值。
+`uin`、`key`、`pass_ticket` 由已登录的微信电脑版在打开公众号页时写出。微信 4.x（`Weixin` / `xwechat` / radium）还要把 `mp.weixin.qq.com` 的 Cookie 一并发给 `getmsg`。程序不计算这些值。
 
-`prepare_account` 给出确认链接。用户把它发给微信电脑版的「文件传输助手」并点开，等作者页加载完后，`capture_session` 扫描本机 `xwechat` 或 `WeChat` 目录，包括 cache 和带 `uin=` 的二进制日志。作者页没有复制链接的按钮，不向用户要页面 URL。任务结束时把 `options` 和 `done_urls` 写入 `job.json`，下次启动可以 `resume_job`。`import_session_url` 只接收调用方已经持有的、带 `uin` 和 `key` 的链接。校验请求是 `profile_ext?action=home`。正文里出现「请在微信客户端打开链接」视为密钥失效。
+`prepare_account` 给出确认链接。用户把它发给微信电脑版的「文件传输助手」并点开，等作者页加载完后保持页面打开，`capture_session` 先读 radium profile 的 History `urls` 表和 HTTP cache 完整 URL，再共享拷贝 `Network\Cookies`（含 WAL）。共享拷贝遇到独占锁时新建 VSS 快照读取，用完删除。作者页没有复制链接的按钮，不向用户要页面 URL。不要为了解锁 Cookies 而退出微信：会话 Cookie（`has_expires=0`）会在进程退出时从磁盘删除。任务结束时把 `options` 和 `done_urls` 写入 `job.json`，下次启动可以 `resume_job`。`import_session_url` 只接收调用方已经持有的、带 `uin` 和 `key` 的链接。校验请求是 `profile_ext?action=getmsg`：`ret=0` 且能解析 `general_msg_list` 才算通过；`ret=-3` / `no session` 是缺 Cookie；首页或正文出现「请在微信客户端打开链接」且没有 `general_msg_list` 才是密钥失效。Cookie 原文只留在 `session.json`，`session_status` 只暴露 `has_cookie`。
 
 `download_one` 不要求已校验会话。它直接请求文章 URL。保存目录优先用会话里的 `biz`，否则用页面里的 `biz`。页面要求在微信内打开、且没有 `js_content` 或 `cdn_url` 时返回失败，不写入文件。
 

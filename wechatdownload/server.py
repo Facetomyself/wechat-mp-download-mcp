@@ -12,6 +12,7 @@ AGENT_INSTRUCTIONS = (
     "微信公众号下载。单篇公开文章不需要会话。"
     "整号历史和合集在没有已校验会话时只返回确认链接，提示先在微信电脑版打开并等作者页加载完成；不要先下载当前页可见的文章。"
     "作者页没有复制链接的按钮，不要让用户从作者页复制 URL。"
+    "capture 失败看 reason：page_not_opened、key_expired、missing_cookie、cookies_locked。后两项要保持作者页打开再捕获，不要退出微信。"
     "结果只有标题、路径和短摘录，不含页面 HTML 或密钥。启动时不扫描微信，也不访问网络。"
 )
 AGENT_BODY_LIMIT = 20_000

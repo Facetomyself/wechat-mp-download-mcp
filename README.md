@@ -1,6 +1,6 @@
 # wechat-mp-download-mcp
 
-本机微信公众号文章下载器，版本 0.2.0。没有界面。MCP 是主入口，命令行调用同一套下载库。
+本机微信公众号文章下载器，版本 0.3.2。没有界面。MCP 是主入口，命令行调用同一套下载库。
 
 历史列表默认完整读取 `getmsg` JSON，并跟随服务端 `next_offset`。请求主机只允许 `mp.weixin.qq.com`。
 
@@ -96,17 +96,17 @@ python -m wechatdownload.server --transport streamable-http --port 4545
 
 ## 会话
 
-整号历史和合集需要微信在打开公众号页时写出的 `uin`、`key`、`pass_ticket`。单篇公开文章不需要。没有已校验会话时，历史和合集只返回确认链接，不下载文章页上已经看得见的内容。每个公众号、每次密钥失效，都做一次：
+整号历史和合集需要已校验会话：`uin`、`key`，微信 4.x 还要 `mp.weixin.qq.com` 的 Cookie。单篇公开文章不需要。没有已校验会话时，历史和合集只返回确认链接，不下载文章页上已经看得见的内容。每个公众号、每次密钥失效，都做一次：
 
 1. `prepare_account`，传入文章链接、合集链接，或含 `__biz` 的文本。
 2. 把返回的 `confirmation_url` 发给微信电脑版的「文件传输助手」并点开，等作者页加载完。微信电脑版没有地址栏，作者页也没有复制链接的按钮。
-3. `capture_session`。它扫描 `%USERPROFILE%\AppData\Roaming\Tencent\xwechat` 和 `WeChat`。作者页加载时，微信会把带 `uin` 和 `key` 的请求写进这些目录。
-4. 扫不到时不要从作者页复制链接。作者页没有复制链接的按钮。把 `confirmation_url` 再发给「文件传输助手」并点开，等页面加载完，再 `capture_session`。
+3. `capture_session`。作者页保持打开，不要退出微信。它先读 radium Chromium 的 History `urls` 表和 HTTP cache 里的完整 URL，再共享拷贝 `Network\Cookies`（含 WAL）。微信运行时 Cookies 常被独占锁，共享拷贝失败则新建 VSS 快照读取，用完删除。校验走 `getmsg` 的 `ret` / `general_msg_list`，不再只看首页 HTML。微信 4.x 的 `wap_sid2` / `wxuin` 是会话 Cookie，退出进程会从磁盘删掉。
+4. 失败时看 `reason`：`page_not_opened` 是作者页还没打开；`key_expired` 是密钥失效，需要重新打开确认页；`missing_cookie` 或 `cookies_locked` 是微信 4.x 缺 Cookie 或文件无法共享读取，请保持作者页打开再捕获，不要退出微信。不要从作者页复制链接。
 5. `session_status` 的 `ready` 为 true 之后，再列历史。
 
-`import_session_url` 只给调用方已经持有的、带 `uin` 和 `key` 的链接。它不是作者页上的操作。
+`import_session_url` 只给调用方已经持有的、带 `uin` 和 `key` 的链接。它不是作者页上的操作。微信 4.x 上仅有链接、没有 Cookie 时，`getmsg` 仍会是 `no session`。
 
-`session_status` 只返回这些公开字段：`ready`、`biz`、`uin_hint`、`has_pass_ticket`、`has_poc_token`、`verified`、`verified_at`、`age_seconds`、`source`。
+`session_status` 只返回这些公开字段：`ready`、`biz`、`uin_hint`、`has_pass_ticket`、`has_poc_token`、`has_cookie`、`verified`、`verified_at`、`age_seconds`、`source`。不返回 Cookie 原文。
 
 密钥失效时，历史任务变成 `needs_session`，并记下 `resume_offset`。重新完成第 2 步和第 3 步后，`resume_job` 从该偏移继续。`cancelled` 和 `failed` 也可以恢复。`done` 不能恢复。
 
@@ -216,7 +216,7 @@ mp_fetch
 
 `list` 返回标题，最多 20 条。`save` 立刻返回 `job_id`，标题在同一次结果和随后的 `mp_job` 里。完整工具面的等价调用是 `list_album` 和 `download_album`。
 
-没有会话就直接请求 `getmsg`，接口是 `ret=-3`、`errmsg=no session`。工具层在发请求前停下。本机 `xwechat` 目录当时也没有扫到可用密钥。
+没有会话就直接请求 `getmsg`，接口是 `ret=-3`、`errmsg=no session`。工具层在发请求前停下。微信 4.x 即使扫到 `uin`/`key`，没有 Cookie 时仍是这一句。
 
 会话就绪后，这 12 篇的正文也可以用案例 1 的方式逐篇保存。合集顺序是：
 

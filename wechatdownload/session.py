@@ -3,8 +3,9 @@ from __future__ import annotations
 import os
 import re
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 from wechatdownload.models import Credential
 
@@ -42,6 +43,35 @@ MEDIA_SUFFIXES = {
     ".pyd",
 }
 MAX_FILE_BYTES = 4_000_000
+SKIP_BINARY_NAMES = {
+    "history",
+    "favicons",
+    "share data",
+    "cookies",
+    "lock",
+    "log",
+    "log.old",
+    "preferences",
+    "history.wxbak",
+    "web data",
+    "network persistent state",
+}
+REASON_PAGE_NOT_OPENED = "page_not_opened"
+REASON_KEY_EXPIRED = "key_expired"
+REASON_MISSING_COOKIE = "missing_cookie"
+REASON_COOKIES_LOCKED = "cookies_locked"
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-%=+/]+$")
+
+
+@dataclass
+class SessionSnapshot:
+    page_opened: bool = False
+    credentials: list[Credential] = field(default_factory=list)
+    cookie: str = ""
+    cookie_status: str = "missing"
+    history_urls: int = 0
+    cache_urls: int = 0
+    profiles: int = 0
 
 
 def default_roots() -> list[Path]:
@@ -74,6 +104,7 @@ def credentials_in_text(text: str, source: str = "", mtime: float = 0) -> list[C
             continue
         ticket_match = TICKET_RE.search(sample)
         poc_match = POC_RE.search(sample)
+        biz_match = re.search(r"__biz=([^&]*)", sample)
         cred = Credential(
             uin=_decode_token(uin_match.group(1)),
             key=_decode_token(key_match.group(1)),
@@ -81,6 +112,7 @@ def credentials_in_text(text: str, source: str = "", mtime: float = 0) -> list[C
             poc_token=_decode_token(poc_match.group(1) if poc_match else ""),
             source=source,
             mtime=mtime,
+            biz=_decode_token(biz_match.group(1) if biz_match else ""),
         )
         if not cred.uin or not cred.key:
             continue
@@ -126,6 +158,8 @@ def iter_candidate_files(roots: list[Path]):
                     suffix = Path(entry.name).suffix.lower()
                     if suffix in MEDIA_SUFFIXES:
                         continue
+                    if entry.name.lower() in SKIP_BINARY_NAMES:
+                        continue
                     stat = entry.stat()
                 except OSError:
                     continue
@@ -149,6 +183,8 @@ def scan_credentials(roots: list[Path] | None = None, limit: int = 20) -> list[C
             continue
         text = raw.decode("utf-8", errors="ignore")
         for cred in credentials_in_text(text, source=str(path), mtime=mtime):
+            if not credential_plausible(cred):
+                continue
             ident = (cred.uin, cred.key, cred.pass_ticket)
             if ident in seen:
                 continue
@@ -157,3 +193,99 @@ def scan_credentials(roots: list[Path] | None = None, limit: int = 20) -> list[C
             if len(found) >= limit:
                 return found
     return found
+
+
+def credentials_from_urls(urls: list[str], source: str, mtime: float = 0) -> list[Credential]:
+    found: list[Credential] = []
+    seen: set[tuple[str, str, str]] = set()
+    for url in urls:
+        for cred in credentials_in_text(url, source=source, mtime=mtime):
+            cred.biz = (parse_qs(urlparse(url).query).get("__biz") or [""])[0]
+            ident = (cred.uin, cred.key, cred.pass_ticket)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            found.append(cred)
+    return found
+
+
+def credential_plausible(cred: Credential) -> bool:
+    if not cred.uin or not cred.key:
+        return False
+    if len(cred.key) < 8 or len(cred.uin) > 128 or len(cred.key) > 1024:
+        return False
+    if not TOKEN_RE.match(cred.uin) or not TOKEN_RE.match(cred.key):
+        return False
+    if cred.pass_ticket and not TOKEN_RE.match(cred.pass_ticket):
+        return False
+    return True
+
+
+def rank_credentials(credentials: list[Credential], biz: str) -> list[Credential]:
+    def score(item: Credential) -> tuple[int, int, int, float]:
+        matched = 1 if biz and item.biz == biz else 0
+        long_key = 1 if len(item.key) >= 64 else 0
+        ticket = 1 if item.pass_ticket else 0
+        return (matched, long_key, ticket, item.mtime)
+
+    unique: dict[tuple[str, str, str], Credential] = {}
+    for item in credentials:
+        if not credential_plausible(item):
+            continue
+        ident = (item.uin, item.key, item.pass_ticket)
+        previous = unique.get(ident)
+        if previous is None or score(item) > score(previous):
+            unique[ident] = item
+    return sorted(unique.values(), key=score, reverse=True)
+
+
+def inspect_session_sources(biz: str, roots: list[Path] | None = None) -> SessionSnapshot:
+    from wechatdownload.chromium import (
+        CookieReadError,
+        cache_urls,
+        chromium_profiles,
+        cookie_header,
+        history_urls,
+        page_opened_for_biz,
+    )
+
+    selected = roots if roots is not None else default_roots()
+    snapshot = SessionSnapshot()
+    profiles = chromium_profiles(selected)
+    snapshot.profiles = len(profiles)
+    cookie_locked = False
+    cookies: list[str] = []
+    all_history: list[str] = []
+    creds: list[Credential] = []
+    for profile in profiles:
+        hist = history_urls(profile)
+        all_history.extend(hist)
+        snapshot.history_urls += len(hist)
+        creds.extend(credentials_from_urls(hist, source=f"history:{profile.name}"))
+        cached = cache_urls(profile)
+        snapshot.cache_urls += len(cached)
+        mtime = 0.0
+        cache_dir = profile / "Cache" / "Cache_Data"
+        if cache_dir.exists():
+            try:
+                mtime = cache_dir.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+        creds.extend(credentials_from_urls(cached, source=f"cache:{profile.name}", mtime=mtime))
+        try:
+            header = cookie_header(profile)
+        except CookieReadError:
+            cookie_locked = True
+            header = ""
+        if header:
+            cookies.append(header)
+    snapshot.page_opened = page_opened_for_biz(all_history, biz) or any(item.biz == biz for item in creds)
+    snapshot.credentials = rank_credentials(creds, biz)
+    if cookies:
+        snapshot.cookie = cookies[0]
+        snapshot.cookie_status = "ok"
+    elif cookie_locked:
+        snapshot.cookie_status = "locked"
+    else:
+        snapshot.cookie_status = "missing"
+    return snapshot

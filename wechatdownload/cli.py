@@ -13,7 +13,8 @@ from wechatdownload.client import CrawlOptions, HistoryCrawler, write_manifest
 from wechatdownload.http import UrllibTransport
 from wechatdownload.listing import diff_parsers
 from wechatdownload.session import default_roots, scan_credentials
-from wechatdownload.urls import KEY_EXPIRED_TEXT, build_home_url
+from wechatdownload.listing import ParseError, parse_getmsg, ret_ok
+from wechatdownload.urls import KEY_EXPIRED_TEXT, build_getmsg_url
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -136,10 +137,21 @@ def cmd_keys(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace) -> int:
     cred = _credential(args)
     transport = UrllibTransport(cookie=cred["cookie"], proxy=args.proxy)
-    url = build_home_url(cred["biz"], cred["uin"], cred["key"], cred["pass_ticket"], cred["poc_token"])
+    url = build_getmsg_url(cred["biz"], cred["uin"], cred["key"], cred["pass_ticket"], 0, poc_token=cred["poc_token"])
     body = transport.get_text(url)
-    if KEY_EXPIRED_TEXT in body:
-        print("扫到的密钥未通过作者页校验。请重新在微信电脑版打开确认页，等页面加载完成后再捕获。")
+    if "no session" in body.lower() and "general_msg_list" not in body.lower():
+        print("getmsg 返回 no session，缺少 Cookie。请保持作者页打开再捕获，不要退出微信。")
+        return 1
+    if KEY_EXPIRED_TEXT in body and "general_msg_list" not in body:
+        print("密钥已失效。请重新在微信电脑版打开确认页，等作者页加载完成后再捕获。")
+        return 1
+    try:
+        page = parse_getmsg(body)
+    except ParseError:
+        print("密钥已失效。请重新在微信电脑版打开确认页，等作者页加载完成后再捕获。")
+        return 1
+    if not ret_ok(page.ret):
+        print(f"getmsg 失败 ret={page.ret} {page.errmsg}".strip())
         return 1
     print("获取密钥成功！请点击下载按钮")
     return 0

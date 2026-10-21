@@ -89,3 +89,4 @@ class Credential:
     poc_token: str = ""
     source: str = ""
     mtime: float = 0
+    biz: str = ""

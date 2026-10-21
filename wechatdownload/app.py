@@ -8,6 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from http.client import InvalidURL
 from urllib.parse import urlparse
 
 from wechatdownload.album import crawl_album
@@ -15,11 +16,21 @@ from wechatdownload.article import excerpt_text, extract_nickname, extract_title
 from wechatdownload.biz import extract_biz
 from wechatdownload.client import CrawlOptions, HistoryCrawler, write_manifest
 from wechatdownload.http import ARTICLE_UA, UrllibTransport
-from wechatdownload.listing import diff_parsers
+from wechatdownload.listing import ParseError, diff_parsers, parse_getmsg, ret_ok
 from wechatdownload.models import ArticleRef, CrawlRow
-from wechatdownload.session import credentials_in_text, scan_credentials
+from wechatdownload.session import (
+    REASON_COOKIES_LOCKED,
+    REASON_KEY_EXPIRED,
+    REASON_MISSING_COOKIE,
+    REASON_PAGE_NOT_OPENED,
+    SessionSnapshot,
+    credentials_in_text,
+    inspect_session_sources,
+    rank_credentials,
+    scan_credentials,
+)
 from wechatdownload.store import SessionStore
-from wechatdownload.urls import KEY_EXPIRED_TEXT, build_home_url, is_collection_url, normalize_content_url
+from wechatdownload.urls import KEY_EXPIRED_TEXT, build_getmsg_url, build_home_url, is_collection_url, normalize_content_url
 
 ALLOWED_HOST = "mp.weixin.qq.com"
 MANUAL_STEP = (
@@ -27,7 +38,23 @@ MANUAL_STEP = (
     "微信电脑版没有地址栏，作者页也没有复制链接的按钮。"
     "扫不到密钥时重新发一次并等加载完成，再 capture_session。"
 )
-VERIFY_FAILED = "扫到的密钥未通过作者页校验。请重新在微信电脑版打开 confirmation_url，等页面加载完成后再 capture_session。"
+MANUAL_QUIT_WECHAT = (
+    "作者页已经打开过。微信 4.x 的会话 Cookie 只在进程还活着时存在，退出会清掉。"
+    "请保持微信电脑版已登录、作者页保持打开，再调用 capture_session。不要退出微信。"
+)
+MANUAL_MISSING_COOKIE = (
+    "已经扫到 uin/key，但 getmsg 返回 no session，缺少 mp.weixin.qq.com 的会话 Cookie。"
+    "请保持微信电脑版已登录，作者页保持打开，再 capture_session。"
+    "不要退出微信，退出会清掉会话 Cookie。不要从作者页复制链接。"
+)
+MANUAL_KEY_EXPIRED = "密钥已失效。请重新在微信电脑版打开 confirmation_url，等作者页加载完成后再 capture_session。"
+VERIFY_FAILED = "扫到的密钥未通过校验。"
+
+
+class VerifyError(RuntimeError):
+    def __init__(self, reason: str, message: str = ""):
+        self.reason = reason
+        super().__init__(message or reason)
 
 
 def default_data_root() -> Path:
@@ -102,16 +129,20 @@ class Job:
 
 
 class App:
-    def __init__(self, root: Path | None = None, transport=None, scan=None):
+    def __init__(self, root: Path | None = None, transport=None, scan=None, inspect=None):
         self.root = root or default_data_root()
         self.root.mkdir(parents=True, exist_ok=True)
         self.store = SessionStore(self.root / "session.json")
         self.transport = transport or UrllibTransport()
         self.scan = scan or scan_credentials
+        self.inspect = inspect or inspect_session_sources
         self.jobs: dict[str, Job] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
         self._load_jobs()
+        cookie = str(self.store.load().get("cookie") or "")
+        if cookie:
+            self.transport.cookie = cookie
 
     def prepare_account(self, text: str) -> dict:
         raw = (text or "").strip()
@@ -136,24 +167,28 @@ class App:
         if not biz:
             return {"ok": False, "error": "还没有公众号 id。请先 prepare_account"}
         roots = [Path(root)] if root else None
-        found = self.scan(roots)
-        if not found:
-            prompt = self._load_page_prompt(biz)
-            prompt["error"] = "没有扫到密钥。请把 confirmation_url 发给「文件传输助手」并点开，等作者页加载完成后再 capture_session。"
-            prompt["scanned"] = 0
-            return prompt
+        snapshot = self._snapshot(biz, roots)
+        scanned = list(self.scan(roots))
+        found = rank_credentials(list(snapshot.credentials) + scanned, biz)
+        last_reason = ""
         last_error = VERIFY_FAILED
         for cred in found:
             try:
-                self._verify(biz, cred.uin, cred.key, cred.pass_ticket, cred.poc_token)
-            except RuntimeError as exc:
+                self._verify(biz, cred.uin, cred.key, cred.pass_ticket, cred.poc_token, cookie=snapshot.cookie)
+            except VerifyError as exc:
+                last_reason = exc.reason
                 last_error = str(exc)
                 continue
-            self._save_secret(biz, cred.uin, cred.key, cred.pass_ticket, cred.poc_token, source="scan")
+            except (RuntimeError, InvalidURL, UnicodeEncodeError, OSError, ValueError) as exc:
+                last_reason = REASON_KEY_EXPIRED
+                last_error = str(exc)
+                continue
+            source = cred.source or "scan"
+            self._save_secret(biz, cred.uin, cred.key, cred.pass_ticket, cred.poc_token, source=source, cookie=snapshot.cookie)
             status = self.session_status()
-            status.update({"ok": True, "scanned": len(found)})
+            status.update({"ok": True, "scanned": len(found), "reason": ""})
             return status
-        return {"ok": False, "error": last_error, "scanned": len(found)}
+        return self._capture_failure(biz, snapshot, found, last_reason, last_error)
 
     def import_session_url(self, url: str) -> dict:
         try:
@@ -167,11 +202,18 @@ class App:
         biz = extract_biz(cleaned) or str(self.store.load().get("biz") or "")
         if not biz:
             return {"ok": False, "error": "链接里没有 __biz，请先 prepare_account"}
+        cookie = str(self.store.load().get("cookie") or getattr(self.transport, "cookie", "") or "")
         try:
-            self._verify(biz, cred.uin, cred.key, cred.pass_ticket, cred.poc_token)
+            self._verify(biz, cred.uin, cred.key, cred.pass_ticket, cred.poc_token, cookie=cookie)
+        except VerifyError as exc:
+            prompt = self._load_page_prompt(biz)
+            prompt.update({"ok": False, "error": str(exc), "reason": exc.reason})
+            return prompt
         except RuntimeError as exc:
-            return {"ok": False, "error": str(exc)}
-        self._save_secret(biz, cred.uin, cred.key, cred.pass_ticket, cred.poc_token, source="import")
+            prompt = self._load_page_prompt(biz)
+            prompt.update({"ok": False, "error": str(exc), "reason": REASON_KEY_EXPIRED})
+            return prompt
+        self._save_secret(biz, cred.uin, cred.key, cred.pass_ticket, cred.poc_token, source="import", cookie=cookie)
         status = self.session_status()
         status["ok"] = True
         return status
@@ -582,6 +624,9 @@ class App:
         return rows
 
     def _history(self, session: dict, options: CrawlOptions) -> list[CrawlRow]:
+        cookie = str(session.get("cookie") or "")
+        if cookie:
+            self.transport.cookie = cookie
         return HistoryCrawler(
             str(session["biz"]),
             str(session["uin"]),
@@ -624,22 +669,107 @@ class App:
             raise ValueError("date_mode 只能是 all、skip 或 stop")
         return crawl, explicit
 
-    def _verify(self, biz: str, uin: str, key: str, pass_ticket: str, poc_token: str) -> None:
-        body = self._get(build_home_url(biz, uin, key, pass_ticket, poc_token))
-        if KEY_EXPIRED_TEXT in body:
-            raise RuntimeError(VERIFY_FAILED)
+    def _verify(self, biz: str, uin: str, key: str, pass_ticket: str, poc_token: str, cookie: str = "") -> None:
+        previous = getattr(self.transport, "cookie", "")
+        if cookie:
+            self.transport.cookie = cookie
+        try:
+            body = self._get(build_getmsg_url(biz, uin, key, pass_ticket, 0, poc_token=poc_token))
+        except Exception:
+            self.transport.cookie = previous
+            raise
+        lowered = body.lower()
+        if "no session" in lowered and "general_msg_list" not in lowered:
+            self.transport.cookie = previous
+            raise VerifyError(REASON_MISSING_COOKIE, MANUAL_MISSING_COOKIE)
+        if KEY_EXPIRED_TEXT in body and "general_msg_list" not in body:
+            self.transport.cookie = previous
+            raise VerifyError(REASON_KEY_EXPIRED, MANUAL_KEY_EXPIRED)
+        try:
+            page = parse_getmsg(body)
+        except ParseError as exc:
+            self.transport.cookie = previous
+            raise VerifyError(REASON_KEY_EXPIRED, MANUAL_KEY_EXPIRED) from exc
+        if not ret_ok(page.ret):
+            self.transport.cookie = previous
+            if str(page.ret) == "-3" or "no session" in (page.errmsg or "").lower():
+                raise VerifyError(REASON_MISSING_COOKIE, MANUAL_MISSING_COOKIE)
+            raise VerifyError(REASON_KEY_EXPIRED, MANUAL_KEY_EXPIRED)
+        if cookie:
+            self.transport.cookie = cookie
+        else:
+            self.transport.cookie = previous
 
-    def _save_secret(self, biz: str, uin: str, key: str, pass_ticket: str, poc_token: str, source: str) -> None:
-        self.store.update(
-            biz=biz,
-            uin=uin,
-            key=key,
-            pass_ticket=pass_ticket,
-            poc_token=poc_token,
-            verified=True,
-            verified_at=time.time(),
-            source=source,
-        )
+    def _save_secret(
+        self,
+        biz: str,
+        uin: str,
+        key: str,
+        pass_ticket: str,
+        poc_token: str,
+        source: str,
+        cookie: str = "",
+    ) -> None:
+        payload = {
+            "biz": biz,
+            "uin": uin,
+            "key": key,
+            "pass_ticket": pass_ticket,
+            "poc_token": poc_token,
+            "verified": True,
+            "verified_at": time.time(),
+            "source": source,
+        }
+        if cookie:
+            payload["cookie"] = cookie
+            self.transport.cookie = cookie
+        self.store.update(**payload)
+
+    def _snapshot(self, biz: str, roots: list[Path] | None) -> SessionSnapshot:
+        try:
+            return self.inspect(biz, roots)
+        except TypeError:
+            return self.inspect(biz)
+
+    def _capture_failure(
+        self,
+        biz: str,
+        snapshot: SessionSnapshot,
+        found: list,
+        last_reason: str,
+        last_error: str,
+    ) -> dict:
+        prompt = self._load_page_prompt(biz)
+        prompt["ok"] = False
+        prompt["scanned"] = len(found)
+        prompt["page_opened"] = snapshot.page_opened
+        prompt["cookie_status"] = snapshot.cookie_status
+        if snapshot.cookie_status == "locked":
+            reason = REASON_COOKIES_LOCKED
+            error = MANUAL_QUIT_WECHAT
+        elif not snapshot.page_opened and not found:
+            reason = REASON_PAGE_NOT_OPENED
+            error = "没有扫到作者页。请把 confirmation_url 发给「文件传输助手」并点开，等作者页加载完成后再 capture_session。"
+        elif last_reason == REASON_MISSING_COOKIE or (found and snapshot.cookie_status != "ok"):
+            reason = REASON_MISSING_COOKIE
+            error = last_error if last_reason == REASON_MISSING_COOKIE else MANUAL_MISSING_COOKIE
+        elif last_reason == REASON_KEY_EXPIRED:
+            reason = REASON_KEY_EXPIRED
+            error = MANUAL_KEY_EXPIRED
+        elif not found:
+            reason = REASON_PAGE_NOT_OPENED
+            error = "没有扫到密钥。请把 confirmation_url 发给「文件传输助手」并点开，等作者页加载完成后再 capture_session。"
+        else:
+            reason = last_reason or REASON_KEY_EXPIRED
+            error = last_error or VERIFY_FAILED
+        prompt["reason"] = reason
+        prompt["error"] = error
+        prompt["manual_step"] = {
+            REASON_COOKIES_LOCKED: MANUAL_QUIT_WECHAT,
+            REASON_MISSING_COOKIE: MANUAL_MISSING_COOKIE,
+            REASON_KEY_EXPIRED: MANUAL_KEY_EXPIRED,
+        }.get(reason, MANUAL_STEP)
+        return prompt
 
     def _get(self, url: str, user_agent: str | None = None) -> str:
         if user_agent is None:

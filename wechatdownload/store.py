@@ -46,6 +46,7 @@ class SessionStore:
             "uin_hint": f"…{uin[-4:]}" if len(uin) >= 4 else "",
             "has_pass_ticket": bool(data.get("pass_ticket")),
             "has_poc_token": bool(data.get("poc_token")),
+            "has_cookie": bool(data.get("cookie")),
             "verified": bool(data.get("verified")),
             "verified_at": verified_at,
             "age_seconds": age,
